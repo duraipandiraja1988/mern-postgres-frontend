@@ -1,0 +1,92 @@
+name: Frontend CI/CD
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm install
+      - name: Build (SQA API URL)
+        env:
+          VITE_API_URL: ${{ vars.SQA_API_URL }}
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+  deploy-sqa:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: SQA
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm install
+      - name: Build for SQA
+        env:
+          VITE_API_URL: ${{ vars.SQA_API_URL }}
+        run: npm run build
+      - name: Deploy to SQA
+        run: echo "Deploying frontend dist/ to SQA (${{ vars.SQA_BASE_URL }})"
+
+  smoke-after-sqa:
+    needs: deploy-sqa
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger smoke tests in Playwright repo
+        env:
+          GH_TOKEN: ${{ secrets.PLAYWRIGHT_REPO_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::PLAYWRIGHT_REPO_TOKEN secret not set - skipping smoke test trigger"
+            exit 0
+          fi
+          gh api repos/${{ github.repository_owner }}/mern-postgres-playwright-tests/dispatches -f event_type=run-smoke -f 'client_payload[environment]=sqa' -f 'client_payload[source]=${{ github.repository }}'
+
+  deploy-uat:
+    needs: smoke-after-sqa
+    runs-on: ubuntu-latest
+    environment: UAT
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm install
+      - name: Build for UAT
+        env:
+          VITE_API_URL: ${{ vars.UAT_API_URL }}
+        run: npm run build
+      - name: Deploy to UAT
+        run: echo "Deploying frontend dist/ to UAT (${{ vars.UAT_BASE_URL }})"
+
+  regression-after-uat:
+    needs: deploy-uat
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger regression tests in Playwright repo
+        env:
+          GH_TOKEN: ${{ secrets.PLAYWRIGHT_REPO_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::PLAYWRIGHT_REPO_TOKEN secret not set - skipping regression test trigger"
+            exit 0
+          fi
+          gh api repos/${{ github.repository_owner }}/mern-postgres-playwright-tests/dispatches -f event_type=run-regression -f 'client_payload[environment]=uat' -f 'client_payload[source]=${{ github.repository }}'
